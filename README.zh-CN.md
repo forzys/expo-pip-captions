@@ -23,6 +23,7 @@
 | 平台 | 实现 | 说明 |
 | --- | --- | --- |
 | iOS 15.1+ | `AVPictureInPictureController`（视频通话内容源） | 窗口由系统掌控：大小、位置、控制按钮。 |
+| Apple 芯片 Mac 上的 iPhone/iPad 应用 | `AVPictureInPictureController`（播放器图层，画布模式） | 字幕绘制进空白视频的画面。见 [Mac](#mac)。 |
 | Android 7+ | `WindowManager` 应用悬浮窗 | 窗口由模块掌控：宽度、位置、拖动、关闭按钮。 |
 | Web / Expo Go | JS 兜底 | 所有调用返回 `supported: false`，不渲染任何内容。 |
 
@@ -265,6 +266,16 @@ addFloatingCaptionListener((event) => {
 - 画中画只能在应用处于前台、且音频会话已激活且非 ambient 时启动。调用 `start` 时若会话类别仍是 `ambient` / `soloAmbient`，模块会将其切换为 `playAndRecord`（或按 `iosAudioSession` 切为 `playback`）并带上 `mixWithOthers`；若应用已自行配置（例如录音库），则只做激活、不改类别。传 `iosAudioSession: "none"` 可完全不干预。
 - 视频是放在“视频通话”型画中画窗口里播放的，这样才能在上面叠加自定义字幕；代价是没有系统的播放 / 暂停 / 快进按钮，需要由你的应用控制播放。
 - 刚启动或刚回到前台时启动可能需要一点时间，模块会重试约 1.6 秒，之后触发 `error`。
+
+### Mac
+
+iPhone/iPad 应用运行在 Apple 芯片 Mac 上（“为 iPad 设计”）时，AVKit 不支持视频通话和 sample buffer 两种画中画内容源。模块会通过 `ProcessInfo.isiOSAppOnMac` 自动识别并切换到**画布模式**，状态中 `renderMode` 为 `"canvas"`。
+
+- 窗口播放一段 12 小时的空白合成视频（首次使用时生成一个很小的视频到缓存目录），自定义视频合成器以 10 fps 把字幕视图的最新截图画进每一帧；字幕更新最多每秒截图 4 次。
+- 窗口带系统播放控制（播放/暂停、快进快退、进度条），只在鼠标悬停时出现，无法去掉：直播流可以隐藏它们，但视频合成不能用于直播流。
+- 用户点窗口的播放/暂停时发出 `playbackToggle` 事件（带 `paused`）。通过更新 `isPaused` 响应（例如暂停录音），按钮状态跟随 `isPaused`；不处理时下一次更新会把按钮恢复。
+- 默认放大字幕字号（×1.35），因为窗口显示的是缩小后的画面；显式设置的 `appearance.fontSize` 优先。
+- 画布模式不支持：字幕窗口内的 `video` 与弹幕。要在 Mac 上播放视频请使用 `video.systemControls`。
 
 ### Android
 

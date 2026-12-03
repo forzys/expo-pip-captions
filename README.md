@@ -23,6 +23,7 @@ Recorded on iOS, with the app in the background.
 | Platform | Implementation | Notes |
 | --- | --- | --- |
 | iOS 15.1+ | `AVPictureInPictureController` with a video-call content source | The system owns the window: size, position and controls. |
+| iPhone/iPad app on Apple silicon Mac | `AVPictureInPictureController` with a player layer (canvas mode) | Captions are drawn into the frames of a blank video. See [Mac](#mac). |
 | Android 7+ | `WindowManager` application overlay | The module owns the window: width, position, drag and close button. |
 | Web / Expo Go | JS fallback | Every call resolves with `supported: false`. Nothing is rendered. |
 
@@ -296,7 +297,8 @@ What else happens differs, because the platforms give apps different amounts of 
 
 ```ts
 type FloatingCaptionEvent = {
-  type: "start" | "stop" | "press" | "error" | "videoReady" | "videoEnd" | "videoError"
+  type: "start" | "stop" | "press" | "error" | "videoReady" | "videoEnd" | "videoError" | "playbackToggle"
+  paused?: boolean         // playbackToggle (Mac): the user pressed the window's play/pause button
   userInitiated?: boolean  // stop: closed by the user rather than by stopFloatingCaptionAsync()
   resumable?: boolean      // iOS stop after a tap with iosTapBehavior "keep"
   message?: string         // error, videoError
@@ -314,6 +316,16 @@ type FloatingCaptionEvent = {
 - Video plays inside a video-call style PiP window, which is what allows custom captions on top of it. The trade-off is that the system play / pause / skip buttons are not available; control playback from your app.
 - Starting can take a moment right after launch or after returning to the foreground; the module retries for about 1.6 seconds, then emits `error`.
 - While the app is in the foreground, iOS may keep the window hidden and show it only when the app goes to the background. The status then reads `active: false` with `reason: "Picture in Picture is starting"`, and `start` is emitted when the window actually appears.
+
+### Mac
+
+An iPhone/iPad app running on an Apple silicon Mac ("Designed for iPad") cannot use the video-call or sample buffer PiP: AVKit reports their content source as unsupported. The module detects this (`ProcessInfo.isiOSAppOnMac`) and switches to **canvas mode** by itself; the status reads `renderMode: "canvas"`.
+
+- The window plays a 12 hour blank composition (a tiny clip generated once into the caches directory). A custom video compositor draws the latest image of the caption view into each frame, at 10 fps; caption updates are captured at most 4 times a second.
+- The window carries the system player controls (play/pause, skip, progress bar). They only show while the pointer is over the window and cannot be removed: a live stream would hide them, but video compositions do not apply to live streams.
+- Play/pause in the window is reported as a `playbackToggle` event with `paused`. Answer by updating `isPaused` (for example, pause your recording); the window's button follows `isPaused`. If you ignore the event, the next update puts the button back.
+- Caption text is enlarged by default (×1.35), since the window shows a scaled-down frame. An explicit `appearance.fontSize` wins.
+- Not available in canvas mode: a `video` inside the caption window and danmaku. Use `video.systemControls` to show a video on a Mac.
 
 ### Android
 

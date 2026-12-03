@@ -177,6 +177,12 @@ export type FloatingCaptionStatus = {
     permissionGranted: boolean
     platform: "ios" | "android" | "web" | "unknown"
     reason?: string
+    /**
+     * iOS only. How the window is drawn: `videoCall` (iPhone/iPad), `canvas` (an iPhone/iPad
+     * app running on a Mac, captions drawn into the frames of a player PiP) or
+     * `systemControls` (`video.systemControls`).
+     */
+    renderMode?: "videoCall" | "canvas" | "systemControls"
     /** Present while a video is loaded. */
     video?: {
         playing: boolean
@@ -187,7 +193,20 @@ export type FloatingCaptionStatus = {
 }
 
 export type FloatingCaptionEvent = {
-    type: "start" | "stop" | "press" | "error" | "videoReady" | "videoEnd" | "videoError"
+    type:
+        | "start"
+        | "stop"
+        | "press"
+        | "error"
+        | "videoReady"
+        | "videoEnd"
+        | "videoError"
+        | "playbackToggle"
+    /**
+     * `playbackToggle` only (Mac canvas mode): the user pressed the window's play/pause
+     * button. Answer by updating `isPaused`; the button follows it.
+     */
+    paused?: boolean
     /**
      * `stop` only: true when the user dismissed the surface (Android close button,
      * iOS system PiP controls) instead of the app calling `stopFloatingCaptionAsync`.

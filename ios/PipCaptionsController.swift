@@ -1,5 +1,7 @@
 import AVFoundation
 import AVKit
+import CoreMedia
+import CoreVideo
 import UIKit
 
 private struct PipCaptionsLayoutMetrics {
@@ -57,6 +59,11 @@ private struct PipCaptionsLayoutMetrics {
         captionScrollMaxLines: 8,
         cornerRadius: 20
       )
+    }
+
+    // On a Mac the window shows a scaled-down video frame, so the default text is enlarged.
+    if ProcessInfo.processInfo.isiOSAppOnMac {
+      metrics.captionFontSize = (metrics.captionFontSize * 1.35).rounded()
     }
 
     let appearance = snapshot.dictionary("appearance")
@@ -122,6 +129,19 @@ final class PipCaptionsController: NSObject, AVPictureInPictureControllerDelegat
   // instead of the video-call PiP that carries our own caption view.
   private var usesSystemControls = false
   private var systemPlayerLayer: AVPlayerLayer?
+  // Mac canvas: an iPhone/iPad app on a Mac only gets a player PiP (the video-call and
+  // sample buffer sources are refused), so the captions are drawn into the frames of a
+  // blank composition that an AVPlayer plays in the window.
+  private var usesCanvasPlayer = false
+  private var canvasPlayer: AVPlayer?
+  private var canvasPlayerLayer: AVPlayerLayer?
+  private var canvasObservations: [NSKeyValueObservation] = []
+  private var lastCanvasResumeAt: CFTimeInterval = 0
+  // When the app last played/paused the canvas player itself, so the resulting state
+  // change is not taken for a tap on the window's controls.
+  private var lastCanvasCommandAt: CFTimeInterval = 0
+  private var lastCanvasCaptureAt: CFTimeInterval = 0
+  private var canvasCaptureScheduled = false
 
   func getStatus(reason: String? = nil) -> [String: Any] {
     let supported = AVPictureInPictureController.isPictureInPictureSupported()
@@ -130,7 +150,8 @@ final class PipCaptionsController: NSObject, AVPictureInPictureControllerDelegat
       "supported": supported,
       "active": isActive,
       "permissionGranted": true,
-      "platform": "ios"
+      "platform": "ios",
+      "renderMode": usesCanvasPlayer ? "canvas" : (usesSystemControls ? "systemControls" : "videoCall")
     ]
 
     if let player {
@@ -291,6 +312,14 @@ final class PipCaptionsController: NSObject, AVPictureInPictureControllerDelegat
       removeSystemPlayerLayer()
     }
 
+    let wantsCanvasPlayer = !wantsSystemControls && ProcessInfo.processInfo.isiOSAppOnMac
+    if let existing = pictureInPictureController,
+      wantsCanvasPlayer != usesCanvasPlayer,
+      !existing.isPictureInPictureActive {
+      pictureInPictureController = nil
+      releaseCanvasPlayer()
+    }
+
     if pictureInPictureController == nil {
       let source: AVPictureInPictureController.ContentSource
       if wantsSystemControls, let player {
@@ -298,6 +327,13 @@ final class PipCaptionsController: NSObject, AVPictureInPictureControllerDelegat
         layer.frame = sourceView.bounds
         sourceView.layer.addSublayer(layer)
         systemPlayerLayer = layer
+        source = AVPictureInPictureController.ContentSource(playerLayer: layer)
+      } else if wantsCanvasPlayer {
+        let layer = AVPlayerLayer()
+        layer.videoGravity = .resizeAspect
+        layer.frame = sourceView.bounds
+        sourceView.layer.addSublayer(layer)
+        canvasPlayerLayer = layer
         source = AVPictureInPictureController.ContentSource(playerLayer: layer)
       } else {
         source = AVPictureInPictureController.ContentSource(
@@ -311,6 +347,7 @@ final class PipCaptionsController: NSObject, AVPictureInPictureControllerDelegat
       controller.requiresLinearPlayback = !wantsSystemControls
       pictureInPictureController = controller
       usesSystemControls = wantsSystemControls
+      usesCanvasPlayer = wantsCanvasPlayer
       updateVideoDisplayLink()
       render()
     }
@@ -322,6 +359,14 @@ final class PipCaptionsController: NSObject, AVPictureInPictureControllerDelegat
 
     // A player PiP only becomes possible once the item can play, which for a remote
     // video takes longer than the retry window; videoStatusChanged starts it then.
+    // The canvas player is built asynchronously; its readyToPlay starts the window.
+    if usesCanvasPlayer, canvasPlayer?.currentItem?.status != .readyToPlay {
+      starting = true
+      lastReason = nil
+      prepareCanvasPlayerIfNeeded()
+      return
+    }
+
     if usesSystemControls, player?.currentItem?.status != .readyToPlay {
       starting = true
       lastReason = nil
@@ -491,6 +536,7 @@ final class PipCaptionsController: NSObject, AVPictureInPictureControllerDelegat
     sourceHeightConstraint?.constant = metrics.sourceHeight
     rootView.layoutIfNeeded()
     systemPlayerLayer?.frame = sourceView.bounds
+    canvasPlayerLayer?.frame = sourceView.bounds
   }
 
   private func cleanupInlineSource() {
@@ -500,6 +546,7 @@ final class PipCaptionsController: NSObject, AVPictureInPictureControllerDelegat
     releaseVideo()
     removeSystemPlayerLayer()
     usesSystemControls = false
+    releaseCanvasPlayer()
     sourceView?.removeFromSuperview()
     sourceView = nil
     pictureInPictureController = nil
@@ -514,6 +561,8 @@ final class PipCaptionsController: NSObject, AVPictureInPictureControllerDelegat
       player: usesSystemControls ? nil : player,
       videoAspect: videoAspect
     )
+    captureCanvasFrame()
+    syncCanvasPlayback()
   }
 
   // MARK: - Video
@@ -738,6 +787,187 @@ final class PipCaptionsController: NSObject, AVPictureInPictureControllerDelegat
     return URL(string: uri)
   }
 
+  // MARK: - Mac canvas
+
+  private func prepareCanvasPlayerIfNeeded() {
+    guard canvasPlayer == nil else { return }
+    captureCanvasFrame()
+    let generation = startGeneration
+    let renderSize = Self.canvasRenderSize(for: canvasCaptionView()?.bounds.size ?? .zero)
+    PipCaptionsCanvas.blankVideoURL { [weak self] url in
+      guard let self, generation == self.startGeneration, self.usesCanvasPlayer, self.canvasPlayer == nil else {
+        return
+      }
+      guard let url, let item = PipCaptionsCanvas.makePlayerItem(blankVideoURL: url, renderSize: renderSize) else {
+        self.cleanupInlineSource()
+        self.fail("Unable to prepare the caption canvas")
+        return
+      }
+
+      let player = AVPlayer(playerItem: item)
+      player.isMuted = true
+      player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+      self.canvasObservations = [
+        item.observe(\.status, options: [.new]) { [weak self] item, _ in
+          DispatchQueue.main.async { self?.canvasStatusChanged(item) }
+        },
+        player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+          DispatchQueue.main.async { self?.canvasTimeControlChanged(player) }
+        }
+      ]
+      self.canvasPlayerLayer?.player = player
+      self.canvasPlayer = player
+      self.lastCanvasCommandAt = CACurrentMediaTime()
+      player.play()
+    }
+  }
+
+  private func canvasStatusChanged(_ item: AVPlayerItem) {
+    guard item === canvasPlayer?.currentItem else { return }
+    switch item.status {
+    case .readyToPlay:
+      if sessionLive, !active, let controller = pictureInPictureController {
+        startPictureInPictureWhenPossible(controller, retriesRemaining: 8, generation: startGeneration)
+      }
+    case .failed:
+      let message = item.error?.localizedDescription ?? "Unable to play the caption canvas"
+      cleanupInlineSource()
+      fail(message)
+    default:
+      break
+    }
+  }
+
+  // The window's play/pause button pauses the recording: a change the app did not ask for
+  // is reported as `playbackToggle`, and the app answers through `isPaused`. A pause that
+  // comes while the window is not up (the system's) is undone instead, at most once a second.
+  private func canvasTimeControlChanged(_ player: AVPlayer) {
+    guard player === canvasPlayer, sessionLive,
+      player.timeControlStatus != .waitingToPlayAtSpecifiedRate else { return }
+    let now = CACurrentMediaTime()
+    guard now - lastCanvasCommandAt > 0.5 else { return }
+    let playerPaused = player.timeControlStatus == .paused
+    let wantsPaused = snapshot.bool("isPaused", default: false)
+    guard playerPaused != wantsPaused else { return }
+
+    if active {
+      emit("playbackToggle", ["paused": playerPaused])
+      return
+    }
+    guard !wantsPaused, now - lastCanvasResumeAt > 1 else { return }
+    lastCanvasResumeAt = now
+    lastCanvasCommandAt = now
+    player.play()
+  }
+
+  // Follows the recording's pause state, so the window shows the matching button.
+  private func syncCanvasPlayback() {
+    guard let player = canvasPlayer, player.currentItem?.status == .readyToPlay else { return }
+    let wantsPaused = snapshot.bool("isPaused", default: false)
+    let playerPaused = player.timeControlStatus == .paused
+    if wantsPaused && playerPaused {
+      refreshPausedCanvas(player)
+      return
+    }
+    guard wantsPaused != playerPaused else { return }
+    lastCanvasCommandAt = CACurrentMediaTime()
+    if wantsPaused {
+      player.pause()
+      refreshPausedCanvas(player)
+    } else {
+      player.play()
+    }
+  }
+
+  // A paused player asks for no frames, so a seek to where it stands makes it compose the
+  // latest caption image once (the paused state, or captions that arrived meanwhile).
+  private func refreshPausedCanvas(_ player: AVPlayer) {
+    player.seek(to: player.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
+  }
+
+  private func releaseCanvasPlayer() {
+    canvasObservations.forEach { $0.invalidate() }
+    canvasObservations = []
+    canvasPlayer?.pause()
+    canvasPlayer = nil
+    canvasPlayerLayer?.player = nil
+    canvasPlayerLayer?.removeFromSuperlayer()
+    canvasPlayerLayer = nil
+    usesCanvasPlayer = false
+    if let captionView = captionViewController?.view, captionView.superview === sourceView {
+      captionView.removeFromSuperview()
+    }
+    PipCaptionsCanvas.setImage(nil)
+  }
+
+  // The caption view is never shown by the system in canvas mode. It stays in the source
+  // view, far outside its bounds, so it is laid out without showing through in the app.
+  private func canvasCaptionView() -> UIView? {
+    guard usesCanvasPlayer, let sourceView, let captionViewController else { return nil }
+    captionViewController.loadViewIfNeeded()
+    let captionView = captionViewController.view!
+    if captionView.superview !== sourceView {
+      captionView.removeFromSuperview()
+      captionView.translatesAutoresizingMaskIntoConstraints = true
+      sourceView.addSubview(captionView)
+    }
+    let size = captionViewController.preferredContentSize
+    let frame = CGRect(
+      x: -20000,
+      y: -20000,
+      width: max(size.width, 220),
+      height: max(size.height, 120)
+    )
+    if captionView.frame != frame {
+      captionView.frame = frame
+    }
+    captionView.layoutIfNeeded()
+    return captionView
+  }
+
+  // Caption updates can arrive many times a second; the window shows at most 4 new images
+  // a second, and a skipped update is picked up by the trailing capture.
+  private func captureCanvasFrame() {
+    guard usesCanvasPlayer else { return }
+    let now = CACurrentMediaTime()
+    let wait = 0.25 - (now - lastCanvasCaptureAt)
+    if wait > 0 {
+      guard !canvasCaptureScheduled else { return }
+      canvasCaptureScheduled = true
+      DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+        guard let self else { return }
+        self.canvasCaptureScheduled = false
+        self.captureCanvasFrame()
+        if let player = self.canvasPlayer, player.timeControlStatus == .paused {
+          self.refreshPausedCanvas(player)
+        }
+      }
+      return
+    }
+    lastCanvasCaptureAt = now
+    captureCanvasFrameNow()
+  }
+
+  private func captureCanvasFrameNow() {
+    guard let captionView = canvasCaptionView() else { return }
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 2
+    format.opaque = true
+    let image = UIGraphicsImageRenderer(bounds: captionView.bounds, format: format).image { context in
+      UIColor.black.setFill()
+      context.fill(captionView.bounds)
+      captionView.layer.render(in: context.cgContext)
+    }
+    PipCaptionsCanvas.setImage(image.cgImage)
+  }
+
+  private static func canvasRenderSize(for size: CGSize) -> CGSize {
+    let width = max(size.width, 220) * 2
+    let height = max(size.height, 120) * 2
+    // Even dimensions keep the video pipeline happy.
+    return CGSize(width: (Int(width) / 2) * 2, height: (Int(height) / 2) * 2)
+  }
+
   // MARK: - Duration
 
   private var usesStaticDurationLabel: Bool {
@@ -785,6 +1015,7 @@ final class PipCaptionsController: NSObject, AVPictureInPictureControllerDelegat
     let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
       guard let self else { return }
       self.captionViewController?.setDurationText(self.durationText())
+      self.captureCanvasFrame()
     }
     RunLoop.main.add(timer, forMode: .common)
     durationTimer = timer
@@ -1434,5 +1665,200 @@ private extension UIApplication {
       controller = presented
     }
     return controller?.view ?? window
+  }
+}
+
+// MARK: - Mac canvas helpers
+
+/// Holds the latest caption image and builds the blank composition the canvas player plays.
+private enum PipCaptionsCanvas {
+  private static let lock = NSLock()
+  private static var image: CGImage?
+  // Long enough for any lecture; the player is restarted if it ever reaches the end.
+  static let duration = CMTime(seconds: 12 * 3600, preferredTimescale: 600)
+
+  static func setImage(_ newImage: CGImage?) {
+    lock.lock()
+    image = newImage
+    lock.unlock()
+  }
+
+  static func currentImage() -> CGImage? {
+    lock.lock()
+    defer { lock.unlock() }
+    return image
+  }
+
+  /// A two second, 64x36 black H.264 clip written once to the caches directory. The
+  /// composition only needs a video track to stretch; its pixels are never shown.
+  static func blankVideoURL(completion: @escaping (URL?) -> Void) {
+    let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+    let url = caches.appendingPathComponent("pipcaptions-canvas-v1.mp4")
+    if FileManager.default.fileExists(atPath: url.path) {
+      completion(url)
+      return
+    }
+
+    DispatchQueue.global(qos: .userInitiated).async {
+      let temporary = caches.appendingPathComponent("pipcaptions-canvas-\(UUID().uuidString).mp4")
+      let finish: (URL?) -> Void = { result in
+        DispatchQueue.main.async { completion(result) }
+      }
+      guard let writer = try? AVAssetWriter(outputURL: temporary, fileType: .mp4) else {
+        finish(nil)
+        return
+      }
+      let width = 64
+      let height = 36
+      let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+        AVVideoCodecKey: AVVideoCodecType.h264,
+        AVVideoWidthKey: width,
+        AVVideoHeightKey: height
+      ])
+      input.expectsMediaDataInRealTime = false
+      let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey as String: width,
+        kCVPixelBufferHeightKey as String: height
+      ])
+      guard writer.canAdd(input) else {
+        finish(nil)
+        return
+      }
+      writer.add(input)
+      guard writer.startWriting() else {
+        finish(nil)
+        return
+      }
+      writer.startSession(atSourceTime: .zero)
+
+      for second in 0..<2 {
+        while !input.isReadyForMoreMediaData {
+          usleep(2000)
+        }
+        var buffer: CVPixelBuffer?
+        if let pool = adaptor.pixelBufferPool {
+          CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer)
+        }
+        guard let buffer else {
+          writer.cancelWriting()
+          finish(nil)
+          return
+        }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        if let base = CVPixelBufferGetBaseAddress(buffer) {
+          memset(base, 0, CVPixelBufferGetDataSize(buffer))
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(second), timescale: 1))
+      }
+      input.markAsFinished()
+      writer.endSession(atSourceTime: CMTime(value: 2, timescale: 1))
+      writer.finishWriting {
+        guard writer.status == .completed else {
+          try? FileManager.default.removeItem(at: temporary)
+          finish(nil)
+          return
+        }
+        try? FileManager.default.removeItem(at: url)
+        do {
+          try FileManager.default.moveItem(at: temporary, to: url)
+          finish(url)
+        } catch {
+          finish(FileManager.default.fileExists(atPath: url.path) ? url : nil)
+        }
+      }
+    }
+  }
+
+  static func makePlayerItem(blankVideoURL: URL, renderSize: CGSize) -> AVPlayerItem? {
+    let asset = AVURLAsset(url: blankVideoURL)
+    guard let sourceTrack = asset.tracks(withMediaType: .video).first else { return nil }
+    let composition = AVMutableComposition()
+    guard let track = composition.addMutableTrack(
+      withMediaType: .video,
+      preferredTrackID: kCMPersistentTrackID_Invalid
+    ) else { return nil }
+    let sourceRange = CMTimeRange(start: .zero, duration: sourceTrack.timeRange.duration)
+    do {
+      try track.insertTimeRange(sourceRange, of: sourceTrack, at: .zero)
+    } catch {
+      return nil
+    }
+    track.scaleTimeRange(sourceRange, toDuration: duration)
+
+    let instruction = PipCaptionsCanvasInstruction(timeRange: CMTimeRange(start: .zero, duration: duration))
+    let videoComposition = AVMutableVideoComposition()
+    videoComposition.customVideoCompositorClass = PipCaptionsCanvasCompositor.self
+    // 10 fps is plenty for text and keeps the CPU cost low during long recordings.
+    videoComposition.frameDuration = CMTime(value: 1, timescale: 10)
+    videoComposition.renderSize = renderSize
+    videoComposition.instructions = [instruction]
+
+    let item = AVPlayerItem(asset: composition)
+    item.videoComposition = videoComposition
+    return item
+  }
+}
+
+/// Marks every frame as changing (`containsTweening`), so the player asks the compositor
+/// for each one instead of reusing the first frame for as long as the source frame stays
+/// the same. No source frames are needed.
+private final class PipCaptionsCanvasInstruction: NSObject, AVVideoCompositionInstructionProtocol {
+  let timeRange: CMTimeRange
+  let enablePostProcessing = false
+  let containsTweening = true
+  var requiredSourceTrackIDs: [NSValue]? { [] }
+  let passthroughTrackID = kCMPersistentTrackID_Invalid
+
+  init(timeRange: CMTimeRange) {
+    self.timeRange = timeRange
+  }
+}
+
+/// Ignores the blank source frames and draws the latest caption image into every frame.
+private final class PipCaptionsCanvasCompositor: NSObject, AVVideoCompositing {
+  var sourcePixelBufferAttributes: [String: any Sendable]? {
+    [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+  }
+
+  var requiredPixelBufferAttributesForRenderContext: [String: any Sendable] {
+    [
+      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+      kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+    ]
+  }
+
+  func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
+
+  func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
+    guard let buffer = request.renderContext.newPixelBuffer() else {
+      request.finish(with: NSError(domain: "PipCaptionsCanvas", code: 1))
+      return
+    }
+    CVPixelBufferLockBaseAddress(buffer, [])
+    defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+    let width = CVPixelBufferGetWidth(buffer)
+    let height = CVPixelBufferGetHeight(buffer)
+    if let context = CGContext(
+      data: CVPixelBufferGetBaseAddress(buffer),
+      width: width,
+      height: height,
+      bitsPerComponent: 8,
+      bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+      space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    ) {
+      let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+      context.setFillColor(UIColor.black.cgColor)
+      context.fill(bounds)
+      if let image = PipCaptionsCanvas.currentImage() {
+        context.draw(image, in: AVMakeRect(
+          aspectRatio: CGSize(width: image.width, height: image.height),
+          insideRect: bounds
+        ))
+      }
+    }
+    request.finish(withComposedVideoFrame: buffer)
   }
 }
