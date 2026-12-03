@@ -1,10 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
 - iOS: an iPhone/iPad app running on a Mac now gets a working caption window. AVKit refuses the video-call source there, so the module switches to a canvas mode: a player PiP whose frames are drawn from the caption view. The status carries `renderMode`.
 - iOS (Mac): the window's play/pause button emits `playbackToggle` with `paused`; the button follows `isPaused`.
 - iOS (Mac): caption text is enlarged by default; `appearance.fontSize` still wins.
+
+## 0.7.1
+
 - iOS: the hidden source view is attached to the topmost presented view controller instead of the root one. A full screen modal covers the root view, and the window must have a visible source view.
 - iOS: when the page holding the hidden source view goes away (a sheet replaced by the next screen, a modal dismissed) while a session is live, the view moves to the page now on top. Before, the window did not appear the next time the app went to the background.
 - The native event is now named `onPipCaptionsStateChange`, so it no longer reaches listeners of other modules that also emit `onStateChange`. `addFloatingCaptionListener` is unchanged.
